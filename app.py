@@ -201,9 +201,16 @@ def _sala_estado(codigo: str, sala: dict) -> dict:
     p2 = (sala.get("player2") or "").strip()
     host = (sala.get("host") or "").strip()
     status = "en_curso" if p2 else "esperando"
-    return {"codigo": (codigo or "").strip().upper(), "host": host, "player2": p2,
+    _out = {"codigo": (codigo or "").strip().upper(), "host": host, "player2": p2,
             "status": status, "llena": bool(p2), "jugadores": 2 if p2 else 1,
             "espectadores": sala.get("espectadores", 0), "juego": sala.get("juego", "")}
+    # FIX SCORE: /estado tambien devuelve el marcador/modo, si no el P2 entra en [casual]
+    for _k in ("score_p1", "score_p2", "score1", "score2", "marcador_p1", "marcador_p2",
+               "score_mode", "modo", "mode", "ft", "formato", "score_format",
+               "score_winner", "score_finished"):
+        if _k in sala:
+            _out[_k] = sala.get(_k)
+    return _out
 
 def _releer_p2_desde_archivo(codigo: str) -> dict:
     """Lee el archivo SIN tocar salas_activas. Sirve para fusionar un P2
@@ -234,11 +241,26 @@ def _borrar(codigo: str) -> bool:
 @app.route('/crear', methods=['POST'])
 def crear_sala():
     data = request.get_json(silent=True) or {}
-    codigo = (data.get("codigo") or "").strip().upper()
+    codigo = (data.get("codigo") or data.get("code") or "").strip().upper()
     ip = data.get("ip"); puerto = data.get("puerto")
-    juego = data.get("juego", "Juego desconocido"); host = data.get("host", "Player")
-    if not codigo or not ip or not puerto or not es_codigo_valido(codigo):
+    juego = data.get("juego") or data.get("game") or data.get("title") or "Juego desconocido"
+    host = data.get("host") or data.get("host_name") or data.get("nickname") or "Player"
+    # FIX SCORE - BUG 1: _score_publish() manda solo codigo/game/host/score,
+    # SIN ip/puerto. Antes esto daba 400 y el score NUNCA se guardaba.
+    # Ahora: si es un update de score de una sala que ya existe, usar ip/puerto
+    # guardados y NO dar 400. Solo dar 400 si ni hay ip/puerto ni sala previa.
+    if not codigo or not es_codigo_valido(codigo):
         return jsonify({"error": "Código inválido o prohibido"}), 400
+    if not ip or not puerto:
+        _load_salas()
+        _prev_room = salas_activas.get(codigo) or {}
+        if _prev_room:
+            ip = ip or _prev_room.get("ip")
+            puerto = puerto or _prev_room.get("puerto")
+            juego = _prev_room.get("juego") or juego
+            host = _prev_room.get("host") or host
+        if not ip or not puerto:
+            return jsonify({"error": "Código inválido o prohibido"}), 400
     with _SALAS_LOCK:
         return _crear_sala_locked(codigo, ip, puerto, juego, host, data)
 
@@ -252,9 +274,58 @@ def _crear_sala_locked(codigo, ip, puerto, juego, host, data):
     # Si la sala ya existe (keepalive), preservar player2 y espectadores
     prev = salas_activas.get(codigo) or {}
     _p2 = prev.get("player2", "")
+    # FIX SCORE - BUG 2: preservar score de prev y pisar con lo que venga en data.
+    # Antes el dict se reconstruia sin score_* y el P2 quedaba en [casual] 0-0.
+    _score = {}
+    for _k in ("score_p1", "score_p2", "score1", "score2",
+               "marcador_p1", "marcador_p2",
+               "score_mode", "modo", "mode", "ft", "formato", "score_format",
+               "score_winner", "score_finished"):
+        if _k in prev:
+            _score[_k] = prev[_k]
+    for _k in ("score_p1", "score_p2", "score1", "score2",
+               "marcador_p1", "marcador_p2",
+               "score_mode", "modo", "mode", "ft", "formato", "score_format",
+               "score_winner", "score_finished"):
+        if _k in data and data.get(_k) is not None and str(data.get(_k)).strip() != "":
+            _score[_k] = data.get(_k)
+    # Normalizar numeros y modo canonico
+    try:
+        for _nk in ("score_p1", "score_p2", "score1", "score2", "marcador_p1", "marcador_p2"):
+            if _nk in _score:
+                _score[_nk] = int(_score[_nk])
+    except Exception:
+        pass
+    try:
+        _m_raw = str(_score.get("score_mode") or _score.get("modo") or _score.get("mode") or _score.get("ft") or _score.get("formato") or _score.get("score_format") or "").strip().upper()
+        _m_canon = ""
+        if "FT3" in _m_raw:
+            _m_canon = "FT3"
+        elif "FT5" in _m_raw:
+            _m_canon = "FT5"
+        elif "FT10" in _m_raw:
+            _m_canon = "FT10"
+        elif "CASUAL" in _m_raw:
+            _m_canon = "Casual"
+        if _m_canon:
+            _score["score_mode"] = _m_canon
+            _score["modo"] = _m_canon
+            _score["mode"] = _m_canon
+            _score["ft"] = _m_canon
+            _score["formato"] = _m_canon
+            _score["score_format"] = _m_canon
+        if "score_p1" in _score:
+            _score["score1"] = _score["score_p1"]
+            _score["marcador_p1"] = _score["score_p1"]
+        if "score_p2" in _score:
+            _score["score2"] = _score["score_p2"]
+            _score["marcador_p2"] = _score["score_p2"]
+    except Exception:
+        pass
     salas_activas[codigo] = {
         "ip": ip, "puerto": puerto, "juego": juego,
         "host": host, "time": time.time(),
+        **_score,
         "player2": _p2,
         # Host vivo = partida viva: el keepalive del host renueva tambien
         # al P2. Si el P2 salio, /salir ya lo borro y _p2 es "".
