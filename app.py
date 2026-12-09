@@ -16,6 +16,49 @@ _SALAS_FILE = Path(os.environ.get("SALAS_FILE", "/tmp/salas_activas.json"))
 # /unirse del P2 que llegaban juntos se pisaban y el P2 desaparecia.
 _SALAS_LOCK = threading.RLock()
 
+# ================= 1.10.0 SAVESTATE / NETPLAY (nuevo frontend) =================
+# El punto fijo NO va en salas_activas.json: un savestate KOF97 en b64 son
+# 150-600KB. Si lo metemos ahi, cada /salas lista megabytes y Render se arrastra.
+# Va en un archivo aparte por sala: /tmp/savestate_<CODIGO>.json
+# En salas_activas.json solo queda metadata: hash, size, label, available.
+# Asi /salas y /rooms siguen siendo livianos y el cliente viejo (o.py) no se rompe.
+_SYNC_LOCK = threading.RLock()
+def _savestate_path(codigo: str) -> Path:
+    c = (codigo or "").strip().upper()
+    safe = "".join(ch for ch in c if ch.isalnum() or ch in ("-", "_")) or "SALA"
+    return Path(os.environ.get("SYNC_DIR", "/tmp")) / f"savestate_{safe}.json"
+def _savestate_save(codigo, b64, h, size, label):
+    try:
+        with _SYNC_LOCK:
+            p = _savestate_path(codigo)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"b64": b64, "hash": h or "", "size": int(size or 0), "label": label or "", "updated_at": time.time()}), encoding="utf-8")
+            tmp.replace(p)
+        return True
+    except Exception as e:
+        print(f"[SYNC] save error {codigo}: {e}")
+        return False
+def _savestate_load(codigo):
+    try:
+        p = _savestate_path(codigo)
+        if not p.exists(): return None
+        d = json.loads(p.read_text(encoding="utf-8") or "{}")
+        if not isinstance(d, dict) or not d.get("b64"): return None
+        return d
+    except Exception as e:
+        print(f"[SYNC] load error {codigo}: {e}")
+        return None
+def _savestate_delete(codigo):
+    try:
+        p = _savestate_path(codigo)
+        if p.exists(): p.unlink()
+    except Exception:
+        pass
+def _sync_meta_from_file(codigo):
+    d = _savestate_load(codigo)
+    if not d: return {"savestate_available": False, "savestate_hash": "", "savestate_size": 0, "sync_label": ""}
+    return {"savestate_available": True, "savestate_hash": d.get("hash",""), "savestate_size": int(d.get("size") or 0), "sync_label": d.get("label","")}
+
 def _load_salas():
     try:
         with _SALAS_LOCK:
@@ -137,7 +180,9 @@ def _pais_desde_payload(data: dict, ip: str):
 def es_codigo_valido(codigo: str) -> bool:
     if not codigo: return False
     codigo = codigo.strip().upper()
-    return bool(re.fullmatch(r"U[A-Z0-9]{7}", codigo) or re.fullmatch(r"U[A-Z0-9]{6,10}", codigo))
+    # Viejo (o.py / RetroBuda): U + 7 alfanum. Nuevo (frontend): ABC123 6 alfanum.
+    # Si no aceptamos el nuevo, /crear del launcher da 400 y el test no arranca.
+    return bool(re.fullmatch(r"U[A-Z0-9]{7}", codigo) or re.fullmatch(r"U[A-Z0-9]{6,10}", codigo) or re.fullmatch(r"[A-Z0-9]{6}", codigo))
 
 def limpiar_expiradas(max_age=90):
     """Expira salas sin actividad reciente.
@@ -152,6 +197,7 @@ def limpiar_expiradas(max_age=90):
         if not v: continue
         if ahora - v.get("time", ahora) > max_age:
             del salas_activas[k]
+            _savestate_delete(k)
             _changed = True
             print(f"[EXPIRA] {k} (sin keepalive > {max_age}s)")
         elif not es_codigo_valido(k):
@@ -203,7 +249,18 @@ def _sala_estado(codigo: str, sala: dict) -> dict:
     status = "en_curso" if p2 else "esperando"
     _out = {"codigo": (codigo or "").strip().upper(), "host": host, "player2": p2,
             "status": status, "llena": bool(p2), "jugadores": 2 if p2 else 1,
-            "espectadores": sala.get("espectadores", 0), "juego": sala.get("juego", "")}
+            "espectadores": sala.get("espectadores", 0), "juego": sala.get("juego", ""),
+            # 1.10.0 NETPLAY: sin esto el launcher nuevo no sabe si hay punto fijo ni con quien conectar
+            "rom": sala.get("rom") or sala.get("juego",""),
+            "core": sala.get("core","fbneo.dll"),
+            "delay": sala.get("delay",2),
+            "sync_label": sala.get("sync_label",""),
+            "savestate_available": bool(sala.get("savestate_available") or _savestate_load(codigo) is not None),
+            "savestate_hash": sala.get("savestate_hash",""),
+            "savestate_size": sala.get("savestate_size",0),
+            "host_ip": sala.get("ip",""), "host_port": sala.get("puerto",5000),
+            "joiner_ip": sala.get("joiner_ip",""), "joiner_port": sala.get("joiner_port",5001),
+            "joiner_name": sala.get("player2","")}
     # FIX SCORE: /estado tambien devuelve el marcador/modo, si no el P2 entra en [casual]
     for _k in ("score_p1", "score_p2", "score1", "score2", "marcador_p1", "marcador_p2",
                "score_mode", "modo", "mode", "ft", "formato", "score_format",
@@ -232,6 +289,7 @@ def _borrar(codigo: str) -> bool:
     _load_salas()
     if codigo in salas_activas:
         del salas_activas[codigo]
+        _savestate_delete(codigo)
         _save_salas()
         print(f"[BORRAR] {codigo} borrado (persistido)")
         return True
@@ -276,6 +334,23 @@ def _crear_sala_locked(codigo, ip, puerto, juego, host, data):
     _p2 = prev.get("player2", "")
     # FIX SCORE - BUG 2: preservar score de prev y pisar con lo que venga en data.
     # Antes el dict se reconstruia sin score_* y el P2 quedaba en [casual] 0-0.
+    # 1.10.0 NETPLAY: preservar campos del frontend nuevo igual que el score.
+    # Sin esto, el keepalive del host (/crear cada 25s) borraba rom/core/delay/
+    # sync_label/savestate_available y el joiner veia la sala sin punto fijo.
+    _net = {}
+    for _nk in ("rom","core","delay","sync_label","savestate_available","savestate_hash","savestate_size","savestate_updated_at","joiner_ip","joiner_port","host_port"):
+        if _nk in prev:
+            _net[_nk] = prev[_nk]
+    for _nk in ("rom","core","delay","sync_label","joiner_ip","joiner_port"):
+        if _nk in data and data.get(_nk) is not None and str(data.get(_nk)).strip() != "":
+            _net[_nk] = data.get(_nk)
+    # savestate meta nunca se pisa con un keepalive vacio: solo con upload explicito o si ya habia archivo
+    _sync_file = _savestate_load(codigo)
+    if _sync_file:
+        _net["savestate_available"] = True
+        _net["savestate_hash"] = _sync_file.get("hash","")
+        _net["savestate_size"] = int(_sync_file.get("size") or 0)
+        _net["sync_label"] = _sync_file.get("label","") or _net.get("sync_label","")
     _score = {}
     for _k in ("score_p1", "score_p2", "score1", "score2",
                "marcador_p1", "marcador_p2",
@@ -326,6 +401,7 @@ def _crear_sala_locked(codigo, ip, puerto, juego, host, data):
         "ip": ip, "puerto": puerto, "juego": juego,
         "host": host, "time": time.time(),
         **_score,
+        **_net,
         "player2": _p2,
         # Host vivo = partida viva: el keepalive del host renueva tambien
         # al P2. Si el P2 salio, /salir ya lo borro y _p2 es "".
@@ -397,7 +473,7 @@ def unirse_sala(codigo):
     actual = (sala.get("player2") or "").strip()
     if actual and actual.lower() != jugador.lower():
         return jsonify({"error": "sala llena", "player2": actual, "host": sala.get("host")}), 409
-    ip_p2 = (data.get("ip") or "").strip()
+    ip_p2 = (data.get("ip") or data.get("joiner_ip") or "").strip()
     if not ip_p2:
         fwd = request.headers.get("X-Forwarded-For", "")
         ip_p2 = fwd.split(",")[0].strip() if fwd else ""
@@ -408,9 +484,22 @@ def unirse_sala(codigo):
     sala["player2_country_code"] = code
     sala["player2_pais"] = name
     sala["player2_flag"] = flag
+    # 1.10.0 NETPLAY: el host necesita la IP/puerto del joiner para UDP directo.
+    # Antes solo se guardaba el nombre, el launcher nuevo no sabia a donde mandar.
+    sala["joiner_ip"] = ip_p2
+    try: sala["joiner_port"] = int(data.get("joiner_port") or data.get("puerto") or 5001)
+    except: sala["joiner_port"] = 5001
+    if "delay" in data: sala["delay"] = data.get("delay")
     _save_salas()
+    _sync = _sync_meta_from_file(codigo)
     print(f"[UNIRSE] {jugador} {flag} {code} -> {codigo} ({sala.get('host')} vs {jugador})")
-    return jsonify({"status": "ok", "codigo": codigo, "host": sala.get("host"), "player2": jugador})
+    return jsonify({"status": "ok", "codigo": codigo, "host": sala.get("host"), "player2": jugador,
+                    "host_ip": sala.get("ip",""), "host_port": sala.get("puerto",5000),
+                    "joiner_ip": sala.get("joiner_ip",""), "joiner_port": sala.get("joiner_port",5001),
+                    "juego": sala.get("juego",""), "rom": sala.get("rom") or sala.get("juego",""),
+                    "core": sala.get("core","fbneo.dll"), "delay": sala.get("delay",2),
+                    "score_p1": sala.get("score_p1",0), "score_p2": sala.get("score_p2",0),
+                    **_sync})
 
 @app.route('/salir/<codigo>', methods=['POST', 'DELETE', 'GET'])
 @app.route('/salir', methods=['POST', 'DELETE', 'GET'])
@@ -571,7 +660,225 @@ def borrar_por_salas(codigo):
         return jsonify({"error": "Sala no encontrada"}), 404
     _borrar(codigo); return jsonify({"status": "borrado", "codigo": codigo})
 
-SERVER_VERSION = "1.9.4"
+SERVER_VERSION = "1.10.0"
+
+@app.after_request
+def _cors(resp):
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    resp.headers["Access-Control-Allow-Methods"] = "GET,POST,DELETE,OPTIONS"
+    return resp
+
+# ================= 1.10.0 ENDPOINTS /rooms (frontend nuevo) =================
+# Son alias de /crear /salas /unirse /estado, pero con formato JSON nuevo
+# {"ok":True,"room":{...}} que espera frontend_launcher_render.py.
+# El cliente viejo (o.py) sigue usando /crear /salas /unirse y no se toca.
+def _public_new(codigo, sala):
+    s = _sala_estado(codigo, sala)
+    return {
+        "code": s["codigo"], "codigo": s["codigo"],
+        "host_name": s.get("host",""), "joiner_name": s.get("player2",""),
+        "rom": s.get("rom") or s.get("juego",""), "core": s.get("core","fbneo.dll"),
+        "ft": s.get("ft","FT3"), "mode": s.get("score_mode") or s.get("mode","FT3"),
+        "delay": s.get("delay",2),
+        "status": s.get("status","esperando"),
+        "host_ip": s.get("host_ip",""), "host_port": s.get("host_port",5000),
+        "joiner_ip": s.get("joiner_ip",""), "joiner_port": s.get("joiner_port",5001),
+        "p1_score": s.get("score_p1",0), "p2_score": s.get("score_p2",0),
+        "winner": s.get("score_winner",0),
+        "savestate_available": s.get("savestate_available",False),
+        "savestate_hash": s.get("savestate_hash",""), "savestate_size": s.get("savestate_size",0),
+        "sync_label": s.get("sync_label",""),
+        "espectadores": s.get("espectadores",0),
+    }
+
+def _gen_code():
+    import random as _r, string as _s
+    return "U" + "".join(_r.choices(_s.ascii_uppercase + _s.digits, k=7))
+
+@app.route('/rooms', methods=['POST'])
+def rooms_crear():
+    data = request.get_json(silent=True) or {}
+    # Aceptar formato nuevo y viejo
+    codigo = (data.get("codigo") or data.get("code") or "").strip().upper()
+    if not codigo: codigo = _gen_code()
+    if not es_codigo_valido(codigo): return jsonify({"ok": False, "error": "codigo invalido"}), 400
+    ip = data.get("host_ip") or data.get("ip") or ""
+    puerto = data.get("host_port") or data.get("puerto") or 5000
+    # Si no viene IP, usar la del request (Render pasa X-Forwarded-For)
+    if not ip:
+        fwd = request.headers.get("X-Forwarded-For","")
+        ip = fwd.split(",")[0].strip() if fwd else (request.remote_addr or "")
+    juego = data.get("juego") or data.get("game") or data.get("rom") or "Juego desconocido"
+    host = data.get("host_name") or data.get("host") or data.get("nickname") or "Player"
+    # Guardar campos nuevos en data para que _crear_sala_locked los preserve
+    data["rom"] = data.get("rom") or juego
+    data["core"] = data.get("core") or "fbneo.dll"
+    data["delay"] = data.get("delay", 2)
+    data["sync_label"] = data.get("sync_label") or data.get("sync_point") or ""
+    with _SALAS_LOCK:
+        _crear_sala_locked(codigo, ip, puerto, juego, host, data)
+    _load_salas()
+    return jsonify({"ok": True, "code": codigo, "codigo": codigo, "room": _public_new(codigo, salas_activas.get(codigo, {}))}), 201
+
+@app.route('/rooms', methods=['GET'])
+def rooms_listar():
+    limpiar_expiradas(max_age=90)
+    with _SALAS_LOCK:
+        _load_salas()
+        out = [_public_new(k, v) for k, v in salas_activas.items() if es_codigo_valido(k)]
+    return jsonify({"ok": True, "rooms": out})
+
+@app.route('/rooms/<codigo>', methods=['GET'])
+def rooms_get(codigo):
+    codigo = (codigo or "").strip().upper()
+    with _SALAS_LOCK:
+        _load_salas()
+        if codigo not in salas_activas: return jsonify({"ok": False, "error": "sala no existe"}), 404
+        return jsonify({"ok": True, "room": _public_new(codigo, salas_activas[codigo])})
+
+@app.route('/rooms/<codigo>/join', methods=['POST'])
+def rooms_join(codigo):
+    codigo = (codigo or "").strip().upper()
+    data = request.get_json(silent=True) or {}
+    jugador = (data.get("joiner_name") or data.get("jugador") or data.get("name") or data.get("player2") or "").strip()
+    rol = (data.get("rol") or "").strip().lower()
+    with _SALAS_LOCK:
+        _load_salas()
+        if codigo not in salas_activas: return jsonify({"ok": False, "error": "sala no existe"}), 404
+        sala = salas_activas[codigo]
+        if rol in ("spectator","espectador"):
+            sala["espectadores"] = sala.get("espectadores",0)+1
+            _save_salas()
+            return jsonify({"ok": True, "room": _public_new(codigo, sala)})
+        if not jugador: return jsonify({"ok": False, "error": "falta jugador"}), 400
+        actual = (sala.get("player2") or "").strip()
+        if actual and actual.lower() != jugador.lower():
+            return jsonify({"ok": False, "error": "sala llena", "player2": actual}), 409
+        ip_p2 = (data.get("joiner_ip") or data.get("ip") or "").strip()
+        if not ip_p2:
+            fwd = request.headers.get("X-Forwarded-For","")
+            ip_p2 = fwd.split(",")[0].strip() if fwd else ""
+        sala["player2"] = jugador
+        sala["player2_time"] = time.time()
+        sala["status"] = "en_curso"
+        sala["joiner_ip"] = ip_p2
+        try: sala["joiner_port"] = int(data.get("joiner_port") or 5001)
+        except: sala["joiner_port"] = 5001
+        _save_salas()
+        return jsonify({"ok": True, "room": _public_new(codigo, sala)})
+
+@app.route('/rooms/<codigo>/heartbeat', methods=['POST'])
+def rooms_heartbeat(codigo):
+    codigo = (codigo or "").strip().upper()
+    data = request.get_json(silent=True) or {}
+    with _SALAS_LOCK:
+        _load_salas()
+        if codigo not in salas_activas: return jsonify({"ok": False, "error": "sala no existe"}), 404
+        sala = salas_activas[codigo]
+        # Keepalive: solo pisa score si viene, nunca borra savestate ni joiner (bug viejo)
+        for k in ("score_p1","score_p2","score1","score2","score_mode","modo","mode","ft"):
+            if k in data: sala[k] = data[k]
+        if "status" in data: sala["status"] = data["status"]
+        sala["time"] = time.time()
+        _save_salas()
+        return jsonify({"ok": True, "room": _public_new(codigo, sala)})
+
+@app.route('/rooms/<codigo>/score', methods=['POST'])
+def rooms_score(codigo):
+    codigo = (codigo or "").strip().upper()
+    data = request.get_json(silent=True) or {}
+    with _SALAS_LOCK:
+        _load_salas()
+        if codigo not in salas_activas: return jsonify({"ok": False, "error": "sala no existe"}), 404
+        sala = salas_activas[codigo]
+        for k in ("score_p1","score_p2","p1_score","p2_score"):
+            if k in data:
+                v = int(data[k])
+                if "p1" in k: sala["score_p1"]=v; sala["score1"]=v; sala["marcador_p1"]=v
+                else: sala["score_p2"]=v; sala["score2"]=v; sala["marcador_p2"]=v
+        if "mode" in data: sala["score_mode"]=data["mode"]; sala["modo"]=data["mode"]; sala["mode"]=data["mode"]
+        if "winner" in data: sala["score_winner"]=int(data["winner"])
+        sala["time"] = time.time()
+        _save_salas()
+        return jsonify({"ok": True, "room": _public_new(codigo, sala)})
+
+@app.route('/rooms/<codigo>/savestate', methods=['POST'])
+def rooms_savestate_upload(codigo):
+    codigo = (codigo or "").strip().upper()
+    data = request.get_json(silent=True) or {}
+    b64 = data.get("savestate_b64") or data.get("b64") or ""
+    if not b64: return jsonify({"ok": False, "error": "falta savestate_b64"}), 400
+    if len(b64) > 8*1024*1024: return jsonify({"ok": False, "error": "savestate muy grande (>8MB b64)"}), 413
+    h = data.get("savestate_hash") or data.get("hash") or ""
+    size = int(data.get("savestate_size") or 0)
+    label = data.get("sync_label") or data.get("sync_point") or ""
+    with _SALAS_LOCK:
+        _load_salas()
+        if codigo not in salas_activas: return jsonify({"ok": False, "error": "sala no existe"}), 404
+        if not _savestate_save(codigo, b64, h, size, label):
+            return jsonify({"ok": False, "error": "no se pudo guardar savestate"}), 500
+        sala = salas_activas[codigo]
+        sala["savestate_available"] = True
+        sala["savestate_hash"] = h
+        sala["savestate_size"] = size
+        sala["sync_label"] = label or sala.get("sync_label","")
+        sala["savestate_updated_at"] = time.time()
+        sala["time"] = time.time()
+        _save_salas()
+        return jsonify({"ok": True, "savestate_hash": h, "savestate_size": size})
+
+@app.route('/rooms/<codigo>/savestate', methods=['GET'])
+def rooms_savestate_download(codigo):
+    codigo = (codigo or "").strip().upper()
+    with _SALAS_LOCK:
+        _load_salas()
+        if codigo not in salas_activas: return jsonify({"ok": False, "error": "sala no existe"}), 404
+        d = _savestate_load(codigo)
+        if not d: return jsonify({"ok": False, "error": "todavia no hay punto fijo"}), 404
+        room = _public_new(codigo, salas_activas[codigo])
+        room["savestate_b64"] = d.get("b64","")
+        return jsonify({"ok": True, "room": room})
+
+@app.route('/salas/<codigo>/savestate', methods=['GET','POST'])
+def salas_savestate_alias(codigo):
+    # Alias viejo para clientes que usan /salas/<codigo>/savestate
+    if request.method == 'POST':
+        return rooms_savestate_upload(codigo)
+    return rooms_savestate_download(codigo)
+
+@app.route('/rooms/<codigo>/start', methods=['POST'])
+def rooms_start(codigo):
+    codigo = (codigo or "").strip().upper()
+    with _SALAS_LOCK:
+        _load_salas()
+        if codigo not in salas_activas: return jsonify({"ok": False, "error": "sala no existe"}), 404
+        salas_activas[codigo]["status"] = "en_curso"
+        salas_activas[codigo]["time"] = time.time()
+        _save_salas()
+        return jsonify({"ok": True, "room": _public_new(codigo, salas_activas[codigo])})
+
+@app.route('/rooms/<codigo>/finish', methods=['POST'])
+def rooms_finish(codigo):
+    codigo = (codigo or "").strip().upper()
+    data = request.get_json(silent=True) or {}
+    with _SALAS_LOCK:
+        _load_salas()
+        if codigo not in salas_activas: return jsonify({"ok": False, "error": "sala no existe"}), 404
+        sala = salas_activas[codigo]
+        if "p1_score" in data: sala["score_p1"]=int(data["p1_score"]); sala["score1"]=int(data["p1_score"])
+        if "p2_score" in data: sala["score_p2"]=int(data["p2_score"]); sala["score2"]=int(data["p2_score"])
+        if "winner" in data: sala["score_winner"]=int(data["winner"])
+        sala["status"] = "finished"
+        sala["time"] = time.time()
+        _save_salas()
+        return jsonify({"ok": True, "room": _public_new(codigo, sala)})
+
+@app.route('/rooms/<codigo>', methods=['DELETE'])
+def rooms_delete(codigo):
+    codigo = (codigo or "").strip().upper()
+    _borrar(codigo)
+    return jsonify({"ok": True})
 
 @app.route('/', methods=['GET'])
 def index():
@@ -580,7 +887,7 @@ def index():
     # 1.9.4: marcador para verificar en el navegador que version esta viva:
     # abrir https://host-1-uray.onrender.com/ debe decir server_version 1.9.4.
     # Si dice otra cosa o no dice nada, Render esta corriendo un app.py viejo.
-    return jsonify({"status": "ok", "server_version": SERVER_VERSION, "salas_activas": len(salas_activas), "chat_mensajes": len(_mensajes_chat), "conectados": len(_presence_online())})
+    return jsonify({"status": "ok", "server_version": SERVER_VERSION, "salas_activas": len(salas_activas), "chat_mensajes": len(_mensajes_chat), "conectados": len(_presence_online()), "savestate_support": True, "netplay_support": True})
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000)
