@@ -348,11 +348,13 @@ def _crear_sala_locked(codigo, ip, puerto, juego, host, data):
     for k in list(salas_activas.keys()):
         if k != codigo and salas_activas[k].get("ip") == ip:
             del salas_activas[k]
+    # Si la sala ya existe (keepalive), preservar player2 y espectadores
+    # FIX 500: prev tiene que definirse ANTES de usarlo. Antes estaba 2 lineas abajo
+    # y cada POST /crear y POST /rooms daba UnboundLocalError -> HTTP 500.
+    prev = salas_activas.get(codigo) or {}
     # Nunca guardar una ruta como nombre del juego (bug lobby: mostraba C:\...\kof97xt.zip)
     juego = _display_game_name(juego, prev.get("rom") or data.get("rom") or "")
     code, name, flag = _pais_desde_payload(data, ip)
-    # Si la sala ya existe (keepalive), preservar player2 y espectadores
-    prev = salas_activas.get(codigo) or {}
     _p2 = prev.get("player2", "")
     # FIX SCORE - BUG 2: preservar score de prev y pisar con lo que venga en data.
     # Antes el dict se reconstruia sin score_* y el P2 quedaba en [casual] 0-0.
