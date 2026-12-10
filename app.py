@@ -660,7 +660,7 @@ def borrar_por_salas(codigo):
         return jsonify({"error": "Sala no encontrada"}), 404
     _borrar(codigo); return jsonify({"status": "borrado", "codigo": codigo})
 
-SERVER_VERSION = "1.10.0"
+SERVER_VERSION = "1.10.1"
 
 @app.after_request
 def _cors(resp):
@@ -889,47 +889,140 @@ def index():
     # Si dice otra cosa o no dice nada, Render esta corriendo un app.py viejo.
     return jsonify({"status": "ok", "server_version": SERVER_VERSION, "salas_activas": len(salas_activas), "chat_mensajes": len(_mensajes_chat), "conectados": len(_presence_online()), "savestate_support": True, "netplay_support": True})
 
-if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000)
-
-import os
+# ================= 1.10.1 REDIS TRAVERSAL (Host Code / UDP rendezvous) =================
+# Redis almacena SOLO endpoints temporales. El trafico de juego sigue siendo UDP P2P.
 import secrets
 import redis
 from flask import jsonify, request
 
+_TRAV_HOST_TTL = 75       # el host renueva cada 20 s
+_TRAV_CLIENT_TTL = 45     # el cliente reintenta la conexion tras registrarse
+_TRAV_PREFIX = "arcade:trav:"
+
+def _trav_redis():
+    url = os.environ.get("REDIS_URL", "").strip()
+    if not url:
+        raise RuntimeError("REDIS_URL no esta configurada")
+    return redis.from_url(url, decode_responses=True, socket_connect_timeout=5,
+                          socket_timeout=5, health_check_interval=30)
+
+def _trav_code(value):
+    code = str(value or "").strip().upper()
+    if not re.fullmatch(r"U[A-Z0-9]{6,10}", code) or not any(ch.isdigit() for ch in code):
+        return None
+    return code
+
+def _trav_endpoint(data):
+    if not isinstance(data, dict):
+        return None
+    ip = str(data.get("ip") or request.headers.get("X-Forwarded-For", "").split(",")[0] or request.remote_addr or "").strip()
+    port = data.get("port")
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return None
+    # Evitar valores arbitrarios y respuestas con campos excesivos.
+    if not ip or len(ip) > 64 or port < 1 or port > 65535:
+        return None
+    name = str(data.get("name") or "")[:31]
+    return {"ip": ip, "port": port, "name": name}
+
+@app.route("/trav/host", methods=["POST"])
+def trav_host_register():
+    data = request.get_json(silent=True) or {}
+    code = _trav_code(data.get("codigo"))
+    endpoint = _trav_endpoint(data)
+    if not code or not endpoint:
+        return jsonify({"ok": False, "error": "codigo o endpoint invalido"}), 400
+    try:
+        client = _trav_redis()
+        client.setex(_TRAV_PREFIX + "host:" + code, _TRAV_HOST_TTL, json.dumps(endpoint, separators=(",", ":")))
+        return jsonify({"ok": True, "codigo": code, "ttl": _TRAV_HOST_TTL})
+    except Exception as error:
+        app.logger.exception("Redis traversal host register failed")
+        return jsonify({"ok": False, "error": "traversal storage unavailable"}), 503
+
+@app.route("/trav/host/<codigo>", methods=["GET"])
+def trav_host_lookup(codigo):
+    code = _trav_code(codigo)
+    if not code:
+        return jsonify({"ok": False, "error": "codigo invalido"}), 400
+    try:
+        raw = _trav_redis().get(_TRAV_PREFIX + "host:" + code)
+        if not raw:
+            return jsonify({"ok": False, "error": "host code no encontrado"}), 404
+        endpoint = json.loads(raw)
+        return jsonify({"ok": True, **endpoint})
+    except Exception:
+        app.logger.exception("Redis traversal host lookup failed")
+        return jsonify({"ok": False, "error": "traversal storage unavailable"}), 503
+
+@app.route("/trav/client", methods=["POST"])
+def trav_client_register():
+    data = request.get_json(silent=True) or {}
+    code = _trav_code(data.get("codigo"))
+    endpoint = _trav_endpoint(data)
+    if not code or not endpoint:
+        return jsonify({"ok": False, "error": "codigo o endpoint invalido"}), 400
+    try:
+        client = _trav_redis()
+        if not client.exists(_TRAV_PREFIX + "host:" + code):
+            return jsonify({"ok": False, "error": "host code no encontrado"}), 404
+        client.setex(_TRAV_PREFIX + "client:" + code, _TRAV_CLIENT_TTL,
+                     json.dumps(endpoint, separators=(",", ":")))
+        return jsonify({"ok": True, "codigo": code, "ttl": _TRAV_CLIENT_TTL})
+    except Exception:
+        app.logger.exception("Redis traversal client register failed")
+        return jsonify({"ok": False, "error": "traversal storage unavailable"}), 503
+
+@app.route("/trav/client/<codigo>", methods=["GET"])
+def trav_client_lookup(codigo):
+    code = _trav_code(codigo)
+    if not code:
+        return jsonify({"ok": False, "found": False, "error": "codigo invalido"}), 400
+    try:
+        raw = _trav_redis().get(_TRAV_PREFIX + "client:" + code)
+        if not raw:
+            return jsonify({"ok": True, "found": False})
+        endpoint = json.loads(raw)
+        return jsonify({"ok": True, "found": True, **endpoint})
+    except Exception:
+        app.logger.exception("Redis traversal client lookup failed")
+        return jsonify({"ok": False, "found": False, "error": "traversal storage unavailable"}), 503
+
+@app.route("/trav/close/<codigo>", methods=["POST"])
+def trav_close(codigo):
+    code = _trav_code(codigo)
+    if not code:
+        return jsonify({"ok": False, "error": "codigo invalido"}), 400
+    try:
+        client = _trav_redis()
+        client.delete(_TRAV_PREFIX + "host:" + code, _TRAV_PREFIX + "client:" + code)
+        return jsonify({"ok": True, "closed": code})
+    except Exception:
+        app.logger.exception("Redis traversal close failed")
+        return jsonify({"ok": False, "error": "traversal storage unavailable"}), 503
+
+# Endpoint temporal de diagnostico Redis. Eliminar junto con REDIS_TEST_TOKEN
+# una vez terminadas las pruebas de despliegue.
 @app.route("/test-redis", methods=["GET"])
 def test_redis():
     expected_token = os.environ.get("REDIS_TEST_TOKEN", "")
     provided_token = request.headers.get("X-Test-Token", "")
-
-    if not expected_token or not secrets.compare_digest(
-        expected_token, provided_token
-    ):
+    if not expected_token or not secrets.compare_digest(expected_token, provided_token):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
-
     try:
-        client = redis.from_url(
-            os.environ["REDIS_URL"],
-            decode_responses=True,
-            socket_connect_timeout=5
-        )
-
+        client = _trav_redis()
         client.ping()
         client.setex("arcade:redis:test", 60, "connection_ok")
         result = client.get("arcade:redis:test")
         client.delete("arcade:redis:test")
-
-        return jsonify({
-            "ok": result == "connection_ok",
-            "connection": "connected",
-            "write": "ok",
-            "read": "ok" if result == "connection_ok" else "failed",
-            "delete": "ok"
-        })
-
+        return jsonify({"ok": result == "connection_ok", "connection": "connected",
+                        "write": "ok", "read": "ok" if result == "connection_ok" else "failed",
+                        "delete": "ok"})
     except Exception as error:
         app.logger.exception("Redis test failed")
-        return jsonify({
-            "ok": False,
-            "error": str(error)
-        }), 500
+        return jsonify({"ok": False, "error": str(error)}), 500
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', '5000')))
