@@ -177,6 +177,25 @@ def _pais_desde_payload(data: dict, ip: str):
         flag = _flag_for_code(code)
     return (code, name, flag)
 
+def _display_game_name(raw, rom_fallback=""):
+    """Nombre a mostrar en el lobby: NUNCA una ruta.
+    Si raw es "C:\\roms\\kof97xt.zip" -> "kof97xt".
+    Si raw es "KOF 97" (nombre custom de la gamelist) -> se deja tal cual.
+    Si raw esta vacio, se deriva del rom."""
+    s = (raw or "").strip() if isinstance(raw, str) else str(raw or "").strip()
+    if not s:
+        s = (rom_fallback or "").strip() if isinstance(rom_fallback, str) else str(rom_fallback or "").strip()
+    if not s:
+        return "Juego desconocido"
+    # Ruta Windows o Unix -> quedarse con el archivo
+    if "\\" in s or "/" in s:
+        s = s.replace("\\", "/").rstrip("/").split("/")[-1]
+    for _ext in (".zip", ".bin", ".iso", ".chd", ".7z", ".rar"):
+        if s.lower().endswith(_ext):
+            s = s[:-len(_ext)]
+            break
+    return s.strip() or "Juego desconocido"
+
 def es_codigo_valido(codigo: str) -> bool:
     if not codigo: return False
     codigo = codigo.strip().upper()
@@ -249,7 +268,8 @@ def _sala_estado(codigo: str, sala: dict) -> dict:
     status = "en_curso" if p2 else "esperando"
     _out = {"codigo": (codigo or "").strip().upper(), "host": host, "player2": p2,
             "status": status, "llena": bool(p2), "jugadores": 2 if p2 else 1,
-            "espectadores": sala.get("espectadores", 0), "juego": sala.get("juego", ""),
+            "espectadores": sala.get("espectadores", 0),
+            "juego": _display_game_name(sala.get("juego") or sala.get("game") or sala.get("title"), sala.get("rom") or ""),
             # 1.10.0 NETPLAY: sin esto el launcher nuevo no sabe si hay punto fijo ni con quien conectar
             "rom": sala.get("rom") or sala.get("juego",""),
             "core": sala.get("core","fbneo.dll"),
@@ -301,7 +321,7 @@ def crear_sala():
     data = request.get_json(silent=True) or {}
     codigo = (data.get("codigo") or data.get("code") or "").strip().upper()
     ip = data.get("ip"); puerto = data.get("puerto")
-    juego = data.get("juego") or data.get("game") or data.get("title") or "Juego desconocido"
+    juego = _display_game_name(data.get("juego") or data.get("game") or data.get("title") or data.get("game_name") or data.get("display_name"), data.get("rom") or "")
     host = data.get("host") or data.get("host_name") or data.get("nickname") or "Player"
     # FIX SCORE - BUG 1: _score_publish() manda solo codigo/game/host/score,
     # SIN ip/puerto. Antes esto daba 400 y el score NUNCA se guardaba.
@@ -328,6 +348,8 @@ def _crear_sala_locked(codigo, ip, puerto, juego, host, data):
     for k in list(salas_activas.keys()):
         if k != codigo and salas_activas[k].get("ip") == ip:
             del salas_activas[k]
+    # Nunca guardar una ruta como nombre del juego (bug lobby: mostraba C:\...\kof97xt.zip)
+    juego = _display_game_name(juego, prev.get("rom") or data.get("rom") or "")
     code, name, flag = _pais_desde_payload(data, ip)
     # Si la sala ya existe (keepalive), preservar player2 y espectadores
     prev = salas_activas.get(codigo) or {}
@@ -439,6 +461,12 @@ def listar_salas():
         if not es_codigo_valido(k):
             continue
         v = dict(v)
+        # Salas viejas guardadas con ruta como juego -> mostrar solo el nombre
+        try:
+            v["juego"] = _display_game_name(v.get("juego") or v.get("game") or v.get("title"), v.get("rom") or "")
+            v["game"] = v["juego"]; v["title"] = v["juego"]
+        except Exception:
+            pass
         # Status explicito para que el cliente no dependa solo del nombre del P2
         v["status"] = "en_curso" if v.get("player2") else "esperando"
         v["llena"] = bool(v.get("player2"))
@@ -678,6 +706,7 @@ def _public_new(codigo, sala):
     return {
         "code": s["codigo"], "codigo": s["codigo"],
         "host_name": s.get("host",""), "joiner_name": s.get("player2",""),
+        "juego": s.get("juego",""), "game": s.get("juego",""), "title": s.get("juego",""), "game_name": s.get("juego",""),
         "rom": s.get("rom") or s.get("juego",""), "core": s.get("core","fbneo.dll"),
         "ft": s.get("ft","FT3"), "mode": s.get("score_mode") or s.get("mode","FT3"),
         "delay": s.get("delay",2),
@@ -709,10 +738,16 @@ def rooms_crear():
     if not ip:
         fwd = request.headers.get("X-Forwarded-For","")
         ip = fwd.split(",")[0].strip() if fwd else (request.remote_addr or "")
-    juego = data.get("juego") or data.get("game") or data.get("rom") or "Juego desconocido"
+    juego = _display_game_name(data.get("juego") or data.get("game") or data.get("title") or data.get("game_name") or data.get("display_name"), data.get("rom") or "")
     host = data.get("host_name") or data.get("host") or data.get("nickname") or "Player"
-    # Guardar campos nuevos en data para que _crear_sala_locked los preserve
-    data["rom"] = data.get("rom") or juego
+    # Rom aparte del nombre a mostrar: rom es para lanzar, juego es para el lobby.
+    # Si no vino rom pero el juego crudo era un archivo .zip, usarlo como rom.
+    _rom_raw = (data.get("rom") or "").strip() if isinstance(data.get("rom"), str) else ""
+    if not _rom_raw:
+        _jg_raw = str(data.get("juego") or data.get("game") or data.get("title") or "")
+        if _jg_raw.lower().endswith((".zip", ".bin", ".iso", ".chd", ".7z", ".rar")):
+            _rom_raw = _jg_raw
+    data["rom"] = _rom_raw
     data["core"] = data.get("core") or "fbneo.dll"
     data["delay"] = data.get("delay", 2)
     data["sync_label"] = data.get("sync_label") or data.get("sync_point") or ""
@@ -912,17 +947,34 @@ def _trav_code(value):
         return None
     return code
 
+def _trav_public_ipv4(value):
+    """Devuelve la IPv4 publica normalizada o None. Rechaza privadas, loopback, link-local,
+    multicast, CGNAT, reservadas e IPv6 (ENet del frontend solo usa IPv4).
+    Para pruebas locales: TRAV_ALLOW_PRIVATE=1."""
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(str(value or "").strip())
+    except ValueError:
+        return None
+    if ip.version != 4:
+        return None
+    if os.environ.get("TRAV_ALLOW_PRIVATE") == "1":
+        return str(ip)
+    return str(ip) if ip.is_global else None
+
 def _trav_endpoint(data):
     if not isinstance(data, dict):
         return None
-    ip = str(data.get("ip") or request.headers.get("X-Forwarded-For", "").split(",")[0] or request.remote_addr or "").strip()
-    port = data.get("port")
+    # 1) ip que descubrio el STUN (IPv4 del socket UDP). Se acepta SOLO si es IPv4 publica:
+    #    evita que alguien registre direcciones de LAN o loopback para que el otro peer les escriba.
+    # 2) si no vino o no es valida, la IP de origen del HTTP (X-Forwarded-For en Render) si es IPv4 publica.
+    fwd = (request.headers.get("X-Forwarded-For", "").split(",")[0] or request.remote_addr or "").strip()
+    ip = _trav_public_ipv4(data.get("ip")) or _trav_public_ipv4(fwd)
     try:
-        port = int(port)
+        port = int(data.get("port"))
     except (TypeError, ValueError):
         return None
-    # Evitar valores arbitrarios y respuestas con campos excesivos.
-    if not ip or len(ip) > 64 or port < 1 or port > 65535:
+    if not ip or port < 1 or port > 65535:
         return None
     name = str(data.get("name") or "")[:31]
     return {"ip": ip, "port": port, "name": name}
