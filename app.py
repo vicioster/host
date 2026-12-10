@@ -891,3 +891,45 @@ def index():
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000)
+
+import os
+import secrets
+import redis
+from flask import jsonify, request
+
+@app.route("/test-redis", methods=["GET"])
+def test_redis():
+    expected_token = os.environ.get("REDIS_TEST_TOKEN", "")
+    provided_token = request.headers.get("X-Test-Token", "")
+
+    if not expected_token or not secrets.compare_digest(
+        expected_token, provided_token
+    ):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+
+    try:
+        client = redis.from_url(
+            os.environ["REDIS_URL"],
+            decode_responses=True,
+            socket_connect_timeout=5
+        )
+
+        client.ping()
+        client.setex("arcade:redis:test", 60, "connection_ok")
+        result = client.get("arcade:redis:test")
+        client.delete("arcade:redis:test")
+
+        return jsonify({
+            "ok": result == "connection_ok",
+            "connection": "connected",
+            "write": "ok",
+            "read": "ok" if result == "connection_ok" else "failed",
+            "delete": "ok"
+        })
+
+    except Exception as error:
+        app.logger.exception("Redis test failed")
+        return jsonify({
+            "ok": False,
+            "error": str(error)
+        }), 500
