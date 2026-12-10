@@ -591,6 +591,13 @@ def cerrar_sala(codigo=None):
 @app.route('/mensajes', methods=['GET'])
 def listar_chat():
     _load_chat()
+    # v5 CANALES: con ?scope= se devuelve SOLO ese canal, asi el chat del juego y el
+    # del lobby no se mezclan. Sin ?scope se devuelve todo (clientes viejos siguen
+    # funcionando). Los mensajes sin scope son del lobby.
+    _scope = (request.args.get("scope") or "").strip()[:32]
+    if _scope:
+        return jsonify([m for m in _mensajes_chat
+                        if str(m.get("scope") or "lobby") == _scope][-100:])
     return jsonify(_mensajes_chat[-100:])
 
 @app.route('/chat', methods=['POST'])
@@ -607,6 +614,7 @@ def enviar_chat():
         # 1.9.3: client_id del cliente (unico por mensaje). Sin el, el cliente
         # no puede deduplicar el eco del server y el mensaje sale 2 veces.
         _cid = str(data.get("client_id") or data.get("cid") or data.get("client_key") or "").strip()
+        _scope = str(data.get("scope") or data.get("sala") or "lobby").strip()[:32] or "lobby"
         with _CHAT_LOCK:
             _load_chat()
             # 1.9.3 IDEMPOTENCIA: si ya existe un mensaje con este client_id
@@ -614,7 +622,7 @@ def enviar_chat():
             # agregar otro. Devolver el historial tal cual.
             if _cid and any(str(m.get("client_id") or "") == _cid for m in _mensajes_chat):
                 return jsonify({"ok": True, "duplicado": True, "mensajes": _mensajes_chat[-100:]})
-            _msg = {"nick": nick[:30], "mensaje": texto, "texto": texto, "id": str(time.time()), "ts": time.time()}
+            _msg = {"nick": nick[:30], "mensaje": texto, "texto": texto, "id": str(time.time()), "ts": time.time(), "scope": _scope}
             if _cid:
                 _msg["client_id"] = _cid
             _mensajes_chat.append(_msg)
