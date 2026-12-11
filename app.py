@@ -344,10 +344,6 @@ def crear_sala():
 
 def _crear_sala_locked(codigo, ip, puerto, juego, host, data):
     limpiar_expiradas()
-    # Borrar otras salas del mismo IP (excepto esta misma, para permitir keepalive)
-    for k in list(salas_activas.keys()):
-        if k != codigo and salas_activas[k].get("ip") == ip:
-            del salas_activas[k]
     # Si la sala ya existe (keepalive), preservar player2 y espectadores
     # FIX 500: prev tiene que definirse ANTES de usarlo. Antes estaba 2 lineas abajo
     # y cada POST /crear y POST /rooms daba UnboundLocalError -> HTTP 500.
@@ -493,8 +489,6 @@ def unirse_sala(codigo):
     rol = (data.get("rol") or "").strip().lower()
     jugador = _extraer_jugador()
     if rol in ("spectator", "espectador"):
-        sala["espectadores"] = sala.get("espectadores", 0) + 1
-        _save_salas()
         return jsonify({"status": "ok", "codigo": codigo, "rol": "spectator",
                         "player2": sala.get("player2", ""), "host": sala.get("host", ""),
                         "room_status": sala.get("status") or ("en_curso" if sala.get("player2") else "esperando")})
@@ -724,16 +718,19 @@ def _public_new(codigo, sala):
     }
 
 def _gen_code():
-    import random as _r, string as _s
-    return "U" + "".join(_r.choices(_s.ascii_uppercase + _s.digits, k=7))
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    while True:
+        code = _trav_code("U" + "".join(secrets.choice(alphabet) for _ in range(7)))
+        if code and code not in salas_activas:
+            return code
 
 @app.route('/rooms', methods=['POST'])
 def rooms_crear():
     data = request.get_json(silent=True) or {}
     # Aceptar formato nuevo y viejo
     codigo = (data.get("codigo") or data.get("code") or "").strip().upper()
-    if not codigo: codigo = _gen_code()
-    if not es_codigo_valido(codigo): return jsonify({"ok": False, "error": "codigo invalido"}), 400
+    if codigo and not _trav_code(codigo):
+        return jsonify({"ok": False, "error": "codigo invalido para traversal"}), 400
     ip = data.get("host_ip") or data.get("ip") or ""
     puerto = data.get("host_port") or data.get("puerto") or 5000
     # Si no viene IP, usar la del request (Render pasa X-Forwarded-For)
@@ -749,14 +746,19 @@ def rooms_crear():
         _jg_raw = str(data.get("juego") or data.get("game") or data.get("title") or "")
         if _jg_raw.lower().endswith((".zip", ".bin", ".iso", ".chd", ".7z", ".rar")):
             _rom_raw = _jg_raw
-    data["rom"] = _rom_raw
-    data["core"] = data.get("core") or "fbneo.dll"
+    data["rom"] = _rom_raw.replace("\\", "/").rsplit("/", 1)[-1]
+    data["core"] = str(data.get("core") or "fbneo.dll").replace("\\", "/").rsplit("/", 1)[-1]
     data["delay"] = data.get("delay", 2)
     data["sync_label"] = data.get("sync_label") or data.get("sync_point") or ""
     with _SALAS_LOCK:
+        limpiar_expiradas()
+        if codigo and codigo in salas_activas:
+            return jsonify({"ok": False, "error": "codigo ya en uso"}), 409
+        if not codigo:
+            codigo = _gen_code()
         _crear_sala_locked(codigo, ip, puerto, juego, host, data)
-    _load_salas()
-    return jsonify({"ok": True, "code": codigo, "codigo": codigo, "room": _public_new(codigo, salas_activas.get(codigo, {}))}), 201
+        room = _public_new(codigo, salas_activas[codigo])
+    return jsonify({"ok": True, "code": codigo, "codigo": codigo, "room": room}), 201
 
 @app.route('/rooms', methods=['GET'])
 def rooms_listar():
@@ -770,7 +772,7 @@ def rooms_listar():
 def rooms_get(codigo):
     codigo = (codigo or "").strip().upper()
     with _SALAS_LOCK:
-        _load_salas()
+        limpiar_expiradas()
         if codigo not in salas_activas: return jsonify({"ok": False, "error": "sala no existe"}), 404
         return jsonify({"ok": True, "room": _public_new(codigo, salas_activas[codigo])})
 
@@ -781,16 +783,15 @@ def rooms_join(codigo):
     jugador = (data.get("joiner_name") or data.get("jugador") or data.get("name") or data.get("player2") or "").strip()
     rol = (data.get("rol") or "").strip().lower()
     with _SALAS_LOCK:
-        _load_salas()
+        limpiar_expiradas()
         if codigo not in salas_activas: return jsonify({"ok": False, "error": "sala no existe"}), 404
         sala = salas_activas[codigo]
-        if rol in ("spectator","espectador"):
-            sala["espectadores"] = sala.get("espectadores",0)+1
-            _save_salas()
+        if rol in ("spectator", "espectador"):
+            # Compatibilidad con launchers viejos; ENet decide la admisión.
             return jsonify({"ok": True, "room": _public_new(codigo, sala)})
         if not jugador: return jsonify({"ok": False, "error": "falta jugador"}), 400
         actual = (sala.get("player2") or "").strip()
-        if actual and actual.lower() != jugador.lower():
+        if actual:
             return jsonify({"ok": False, "error": "sala llena", "player2": actual}), 409
         ip_p2 = (data.get("joiner_ip") or data.get("ip") or "").strip()
         if not ip_p2:
@@ -810,7 +811,7 @@ def rooms_heartbeat(codigo):
     codigo = (codigo or "").strip().upper()
     data = request.get_json(silent=True) or {}
     with _SALAS_LOCK:
-        _load_salas()
+        limpiar_expiradas()
         if codigo not in salas_activas: return jsonify({"ok": False, "error": "sala no existe"}), 404
         sala = salas_activas[codigo]
         # Keepalive: solo pisa score si viene, nunca borra savestate ni joiner (bug viejo)
