@@ -591,13 +591,6 @@ def cerrar_sala(codigo=None):
 @app.route('/mensajes', methods=['GET'])
 def listar_chat():
     _load_chat()
-    # v5 CANALES: con ?scope= se devuelve SOLO ese canal, asi el chat del juego y el
-    # del lobby no se mezclan. Sin ?scope se devuelve todo (clientes viejos siguen
-    # funcionando). Los mensajes sin scope son del lobby.
-    _scope = (request.args.get("scope") or "").strip()[:32]
-    if _scope:
-        return jsonify([m for m in _mensajes_chat
-                        if str(m.get("scope") or "lobby") == _scope][-100:])
     return jsonify(_mensajes_chat[-100:])
 
 @app.route('/chat', methods=['POST'])
@@ -614,7 +607,6 @@ def enviar_chat():
         # 1.9.3: client_id del cliente (unico por mensaje). Sin el, el cliente
         # no puede deduplicar el eco del server y el mensaje sale 2 veces.
         _cid = str(data.get("client_id") or data.get("cid") or data.get("client_key") or "").strip()
-        _scope = str(data.get("scope") or data.get("sala") or "lobby").strip()[:32] or "lobby"
         with _CHAT_LOCK:
             _load_chat()
             # 1.9.3 IDEMPOTENCIA: si ya existe un mensaje con este client_id
@@ -622,7 +614,7 @@ def enviar_chat():
             # agregar otro. Devolver el historial tal cual.
             if _cid and any(str(m.get("client_id") or "") == _cid for m in _mensajes_chat):
                 return jsonify({"ok": True, "duplicado": True, "mensajes": _mensajes_chat[-100:]})
-            _msg = {"nick": nick[:30], "mensaje": texto, "texto": texto, "id": str(time.time()), "ts": time.time(), "scope": _scope}
+            _msg = {"nick": nick[:30], "mensaje": texto, "texto": texto, "id": str(time.time()), "ts": time.time()}
             if _cid:
                 _msg["client_id"] = _cid
             _mensajes_chat.append(_msg)
@@ -996,6 +988,8 @@ def trav_host_register():
     endpoint = _trav_endpoint(data)
     if not code or not endpoint:
         return jsonify({"ok": False, "error": "codigo o endpoint invalido"}), 400
+    # espectadores permitidos (frontend nuevo manda "spectators"; si falta, se asume que si)
+    endpoint["spectators"] = data.get("spectators", True) is not False
     try:
         client = _trav_redis()
         client.setex(_TRAV_PREFIX + "host:" + code, _TRAV_HOST_TTL, json.dumps(endpoint, separators=(",", ":")))
@@ -1052,6 +1046,70 @@ def trav_client_lookup(codigo):
         app.logger.exception("Redis traversal client lookup failed")
         return jsonify({"ok": False, "found": False, "error": "traversal storage unavailable"}), 503
 
+# ---- Espectadores (como Retrobuda --spectator --join CODE) ----
+# Cada espectador registra su endpoint UDP publico; el host consulta la lista cada ~1 s, les abre el NAT
+# (hole punch) y los acepta por ENet. Hash por sala: campo "ip:port" -> {"name","t"}. Los campos no
+# expiran solos en Redis, por eso se filtran por "t" al leer.
+_TRAV_SPEC_TTL = 45
+_TRAV_SPEC_MAX = 32
+
+@app.route("/trav/spectator", methods=["POST"])
+def trav_spectator_register():
+    data = request.get_json(silent=True) or {}
+    code = _trav_code(data.get("codigo"))
+    endpoint = _trav_endpoint(data)
+    if not code or not endpoint:
+        return jsonify({"ok": False, "error": "codigo o endpoint invalido"}), 400
+    try:
+        client = _trav_redis()
+        raw_host = client.get(_TRAV_PREFIX + "host:" + code)
+        if not raw_host:
+            return jsonify({"ok": False, "error": "host code no encontrado"}), 404
+        try:
+            if json.loads(raw_host).get("spectators", True) is False:
+                return jsonify({"ok": False, "error": "la sala no permite espectadores"}), 403
+        except Exception:
+            pass
+        key = _TRAV_PREFIX + "spec:" + code
+        if client.hlen(key) >= _TRAV_SPEC_MAX:
+            _trav_spec_prune(client, key)
+            if client.hlen(key) >= _TRAV_SPEC_MAX:
+                return jsonify({"ok": False, "error": "demasiados espectadores"}), 429
+        field = "%s:%d" % (endpoint["ip"], endpoint["port"])
+        client.hset(key, field, json.dumps({"name": endpoint["name"], "t": int(time.time())}, separators=(",", ":")))
+        client.expire(key, _TRAV_SPEC_TTL)
+        return jsonify({"ok": True, "codigo": code, "ttl": _TRAV_SPEC_TTL})
+    except Exception:
+        app.logger.exception("Redis traversal spectator register failed")
+        return jsonify({"ok": False, "error": "traversal storage unavailable"}), 503
+
+def _trav_spec_prune(client, key):
+    now = int(time.time())
+    fresh = []
+    for field, raw in (client.hgetall(key) or {}).items():
+        try:
+            t = int(json.loads(raw).get("t", 0))
+        except Exception:
+            t = 0
+        if now - t > _TRAV_SPEC_TTL:
+            client.hdel(key, field)
+        else:
+            fresh.append(field)
+    return fresh
+
+@app.route("/trav/spectators/<codigo>", methods=["GET"])
+def trav_spectators_lookup(codigo):
+    code = _trav_code(codigo)
+    if not code:
+        return jsonify({"ok": False, "error": "codigo invalido"}), 400
+    try:
+        fresh = _trav_spec_prune(_trav_redis(), _TRAV_PREFIX + "spec:" + code)
+        # Lista plana "ip:port,ip:port": el parser JSON del frontend (rv::jsonGetString) solo lee valores simples.
+        return jsonify({"ok": True, "count": len(fresh), "endpoints": ",".join(fresh)})
+    except Exception:
+        app.logger.exception("Redis traversal spectators lookup failed")
+        return jsonify({"ok": False, "error": "traversal storage unavailable"}), 503
+
 @app.route("/trav/close/<codigo>", methods=["POST"])
 def trav_close(codigo):
     code = _trav_code(codigo)
@@ -1059,7 +1117,8 @@ def trav_close(codigo):
         return jsonify({"ok": False, "error": "codigo invalido"}), 400
     try:
         client = _trav_redis()
-        client.delete(_TRAV_PREFIX + "host:" + code, _TRAV_PREFIX + "client:" + code)
+        client.delete(_TRAV_PREFIX + "host:" + code, _TRAV_PREFIX + "client:" + code,
+                      _TRAV_PREFIX + "spec:" + code)
         return jsonify({"ok": True, "closed": code})
     except Exception:
         app.logger.exception("Redis traversal close failed")
